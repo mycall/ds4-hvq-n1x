@@ -1,5 +1,9 @@
 # Layer-loop review on N1X
 
+For 1214 hVQ, see the [intelligence benchmarks](docs/benchmarks/ds41-hvq-n1x-quality.md).
+The `ds41f` profile defaults to one pass. The historical screens below
+cover 1017 and Flash Next.
+
 Select looping candidates for standardized reasoning benchmarks and use local N1X runs to screen for serving regressions. The local targets are DeepSeek-V4.1-Flash-1017 UD-IQ2_XXS and Qwen3.8-Flash-Next W4A16 AutoRound.
 
 [November 30 requalification evidence](docs/evidence/experiments/n1x-layer-loop-2026-11-30.md)

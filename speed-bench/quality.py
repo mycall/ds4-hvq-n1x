@@ -244,6 +244,62 @@ def options(args, group):
                 max_tokens=args.max_tokens or (256 if vt else 1536))
 
 
+def repetition(text):
+    """Aggregate evidence only. Do not serialize reasoning text or derived phrases."""
+    text = text.casefold()
+    words = re.findall(r"\w+(?:['’]\w+)?|[^\w\s]", text)
+    # Longest contiguous exact cycle. A matching run at lag d of length L
+    # identifies L+d repeated units, including the initial copy.
+    span = period = 0
+    for lag in range(1, min(64, len(words) // 3) + 1):
+        run = 0
+        for i in range(lag, len(words)):
+            run = run + 1 if words[i] == words[i - lag] else 0
+            if run >= 2 * lag and run + lag > span:
+                span, period = run + lag, lag
+
+    def duplicate_pct(seq, width):
+        count = len(seq) - width + 1
+        if count <= 0:
+            return None
+        unique = {tuple(seq[i:i + width]) for i in range(count)}
+        return round(100 * (count - len(unique)) / count, 2)
+
+    # Sentence overlap is a lexical proxy. Ignore short lines and preserve
+    # numbers so successive computations are less likely to appear identical.
+    seen, recent = set(), []
+    exact = near = sentences = 0
+    for part in re.split(r"(?<=[.!?])\s+|[\n。！？]+", text):
+        terms = tuple(re.findall(r"\w+", part))
+        if len(terms) < 8:
+            continue
+        sentences += 1
+        vocab = set(terms)
+        if terms in seen:
+            exact += 1
+        elif any(len(vocab & other) >= .8 * len(vocab | other) for other in recent):
+            near += 1
+        seen.add(terms)
+        recent = recent[-31:] + [vocab]
+    return dict(units=len(words), cycle_units=span, period_units=period,
+                duplicate_pct={str(w): duplicate_pct(words, w) for w in (4, 16, 64)},
+                tail16_pct=duplicate_pct(words[-512:], 16),
+                sentences=sentences, exact_sentences=exact, similar_sentences=near)
+
+
+def repetition_report(rows):
+    out = {}
+    for channel in ("reasoning", "answer"):
+        stats = [r["repetition"][channel] for r in rows]
+        out[channel] = dict(
+            with_text=sum(s["units"] > 0 for s in stats),
+            cycles_64plus=sum(s["cycle_units"] >= 64 for s in stats),
+            repeated_tail=sum(s["units"] >= 512 and s["tail16_pct"] >= 50 for s in stats),
+            repeated_sentences=sum(s["exact_sentences"] >= 3 for s in stats),
+            similar_sentences=sum(s["similar_sentences"] >= 3 for s in stats))
+    return out
+
+
 def evaluate(args, item, meta, graders):
     group, _, prompt, gold = item
     start = time.monotonic()
@@ -271,10 +327,16 @@ def evaluate(args, item, meta, graders):
     score = grade(group, gold, text, graders) if text.strip() else 0
     if not 0 <= score <= 1:
         raise ValueError(f"invalid score {score}")
-    return dict(**meta, response=text, score=score, finish_reason=finish,
+    row = dict(**meta, response=text, score=score, finish_reason=finish,
                 seconds=round(elapsed, 4), prompt_tokens=prompt_tokens,
                 cached_tokens=(usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
                 completion_tokens=usage["completion_tokens"])
+    if getattr(args, "repetition", False):
+        reasoning = choice["message"].get("reasoning_content") or ""
+        if not isinstance(reasoning, str):
+            raise ValueError("expected text in reasoning_content")
+        row["repetition"] = dict(reasoning=repetition(reasoning), answer=repetition(text))
+    return row
 
 
 def summarize(rows):
@@ -294,29 +356,43 @@ def summarize(rows):
             for key, group in groups.items()}
 
 
-def capped_cases(folder, plan):
-    """Validate the original run before filtering by its recorded finish reasons."""
+def capped_cases(folder, plan, replay=False):
+    """Verify a complete source, including a subset from an earlier retry."""
     manifest = json.loads((folder / "manifest.json").read_bytes())
     summary = json.loads((folder / "summary.json").read_bytes())
-    original = manifest["requests"]
-    expected = {g: dict(opts, max_tokens=original[g]["max_tokens"])
-                for g, opts in plan["requests"].items()}
-    parent = digest(encode(dict(plan, requests=expected)))
+    base = {k: v for k, v in manifest.items()
+            if k not in ("plan_sha256", "label", "port", "python")}
+    parent = digest(encode(base))
     if (parent != manifest["plan_sha256"] or parent != summary["plan_sha256"]
-            or original != expected or manifest["cases"] != plan["cases"]):
-        raise ValueError("retry requires the same source plan except for --max-tokens")
+            or any(base[k] != plan[k] for k in ("suite", "protocol", "sources"))):
+        raise ValueError("retry requires the same source plan")
+    positions = {case["sha256"]: i for i, case in enumerate(plan["cases"])}
+    indices = [positions.get(case["sha256"], -1) for case in base["cases"]]
+    if ("retry_of" not in base and "replay_of" not in base
+            and base["cases"] != plan["cases"]):
+        raise ValueError("retry requires the same source plan")
+    if -1 in indices or indices != sorted(set(indices)):
+        raise ValueError("retry requires the same source plan and case order")
+
     selected = {}
-    for i, case in enumerate(plan["cases"]):
-        path = folder / f"row-{i + 1:06}.json"
+    for i, (case, index) in enumerate(zip(base["cases"], indices), 1):
+        path = folder / f"row-{i:06}.json"
         row = json.loads(path.read_bytes())
-        if (row["plan"] != parent or any(row[k] != v for k, v in case.items())
+        if (case != plan["cases"][index] or row["plan"] != parent
+                or any(row[k] != v for k, v in case.items())
                 or row["finish_reason"] not in ("stop", "length")):
             raise ValueError(f"retry case mismatch in {path}")
+        group = case["group"]
+        old = base["requests"][group]
+        new = plan["requests"][group]
+        if dict(new, max_tokens=old["max_tokens"]) != old:
+            raise ValueError("retry requires the same source plan except for --max-tokens")
         if row["finish_reason"] == "length":
-            group = case["group"]
-            if plan["requests"][group]["max_tokens"] <= original[group]["max_tokens"]:
+            if replay and new["max_tokens"] != old["max_tokens"]:
+                raise ValueError("replay requires the same --max-tokens")
+            if not replay and new["max_tokens"] <= old["max_tokens"]:
                 raise ValueError("retry requires a higher --max-tokens")
-            selected[i] = row["score"]
+            selected[index] = row["score"]
     if len(selected) != sum(g["cap_hits"] for g in summary["groups"].values()):
         raise ValueError("cap count disagrees with source summary")
     return parent, selected
@@ -330,16 +406,21 @@ def run(args, items, graders, sources):
     groups = sorted({r["group"] for r in cases})
     settings = {g: options(args, g) for g in groups}
     plan = dict(protocol=1, suite=args.suite, sources=sources, requests=settings, cases=cases)
-    if args.retry_capped:
-        parent, selected = capped_cases(args.retry_capped, plan)
+    replay = getattr(args, "replay_capped", None)
+    source = replay or args.retry_capped
+    diagnose = getattr(args, "repetition", False)
+    if source:
+        parent, selected = capped_cases(source, plan, replay=bool(replay))
         if not selected:
             print("No capped cases to retry.")
             return
         cases = [cases[i] for i in selected]
         items = [items[i] for i in selected]
         groups = sorted({r["group"] for r in cases})
-        plan.update(cases=cases, requests={g: settings[g] for g in groups},
-                    retry_of=parent)
+        plan.update(cases=cases, requests={g: settings[g] for g in groups})
+        plan["replay_of" if replay else "retry_of"] = parent
+    if diagnose:
+        plan["repetition_version"] = 1
     fingerprint = digest(encode(plan))
     print(f"{len(items)} cases, plan SHA-256 {fingerprint}", flush=True)
     if args.prepare or args.dry_run:
@@ -366,7 +447,8 @@ def run(args, items, graders, sources):
         path = out / f"row-{index:06}.json"
         if args.resume and path.exists():
             row = json.loads(path.read_bytes())
-            if any(row.get(key) != value for key, value in meta.items()) or row["plan"] != fingerprint:
+            if (any(row.get(key) != value for key, value in meta.items())
+                    or row["plan"] != fingerprint or (diagnose and "repetition" not in row)):
                 raise ValueError(f"case mismatch in {path}")
         else:
             print(f"[{index}/{len(items)}] {meta['group']} {meta['id']}", flush=True)
@@ -375,10 +457,13 @@ def run(args, items, graders, sources):
             write(path, row)
         rows.append(row)
     report = dict(plan_sha256=fingerprint, label=args.label, groups=summarize(rows))
-    if args.retry_capped:
-        report["retry"] = dict(source_plan=parent, original_full_credit=sum(s == 1 for s in selected.values()),
-                               gained=sum(s < 1 and r["score"] == 1 for s, r in zip(selected.values(), rows)),
-                               lost=sum(s == 1 and r["score"] < 1 for s, r in zip(selected.values(), rows)))
+    if diagnose:
+        report["repetition"] = repetition_report(rows)
+    if source:
+        report["replay" if replay else "retry"] = dict(
+            source_plan=parent, original_full_credit=sum(s == 1 for s in selected.values()),
+            gained=sum(s < 1 and r["score"] == 1 for s, r in zip(selected.values(), rows)),
+            lost=sum(s == 1 and r["score"] < 1 for s, r in zip(selected.values(), rows)))
     write(out / "summary.json", report)
     print(json.dumps(report, indent=2))
 
@@ -402,10 +487,17 @@ def main():
     p.add_argument("--effort", default="medium", choices=["none", "low", "medium", "high", "max"],
                    help="reasoning effort for non-RULER cases")
     p.add_argument("--max-tokens", type=int, help="override output caps (1536 reasoning, 256 RULER)")
-    p.add_argument("--retry-capped", type=Path, metavar="DIR",
-                   help="retry only length-limited cases from a completed run with higher --max-tokens")
+    repeat = p.add_mutually_exclusive_group()
+    repeat.add_argument("--retry-capped", type=Path, metavar="DIR",
+                        help="retry capped cases from a completed run with higher --max-tokens")
+    repeat.add_argument("--replay-capped", type=Path, metavar="DIR",
+                        help="rerun capped cases with the same token cap and request settings")
+    p.add_argument("--repetition", action="store_true",
+                   help="measure lexical repetition separately for reasoning and visible text")
     p.add_argument("--timeout", type=int, default=1800, help="HTTP timeout in seconds")
     args = p.parse_args()
+    if args.replay_capped and args.prepare:
+        p.error("--replay-capped cannot be used with --prepare")
     if args.retry_capped and (args.prepare or not args.max_tokens):
         p.error("--retry-capped requires --max-tokens and cannot be used with --prepare")
     if args.suite == "loop" and args.limit is None:

@@ -11,7 +11,7 @@ OpenCode setup and N1X benchmarks use `ds41f-1214-hVQ`.
 |---|---|
 | Run on RTX Spark N1X | [Quick start](#quick-start) · [Windows prerequisites](native/windows/README.md) · [hVQ settings](native/windows/hvq-settings.md) |
 | Connect a client | [OpenCode](#4-use-opencode-or-run-the-local-checks) · [HTTP API](#http-compatibility) · [Features](#what-you-can-do) |
-| Compare results | [N1X measurements](#performance-and-release-evidence) · [Historical benchmarks](#historical-benchmarks) |
+| Compare results | [N1X measurements](#performance-and-release-evidence) · [Intelligence benchmarks](docs/benchmarks/ds41-hvq-n1x-quality.md) · [Historical benchmarks](#historical-benchmarks) |
 | Explore DwarfStar | [Model catalog](#supported-model-families) · [Linux build](#build) · [Documentation](docs/README.md) |
 
 ## Quick start
@@ -57,6 +57,7 @@ memory-intensive applications before starting.
 ### 3. Start the server and ask a question
 
 The launcher and project OpenCode configuration default to 1214 hVQ.
+**The `ds41f` profile uses one pass.** LoopCD and LoopLoRA are opt-in.
 You can omit `-Profile` or use `ds41f` or `ds41f-1214-hVQ`.
 Pass `-ReasoningEffort 90` on `run` only. The full profile name also works with older ZIPs.
 
@@ -116,7 +117,11 @@ The built-in `test` checks the running server. The optional `bench` runs
 For accuracy and long-context retention, use the [ds4-bench quality
 suites](docs/benchmarks/quality.md) with a running server. The source build's
 `--suite loop` runs a 12-case screen across LiveBench Reasoning, MATH-500,
-GPQA Diamond and RULER variable tracking. Use `--suite all` for the larger set.
+GPQA Diamond and RULER variable tracking. Use `--suite all` for all 854 cases.
+The [1214 hVQ intelligence results](docs/benchmarks/ds41-hvq-n1x-quality.md)
+cover the full suite with LoopLoRA and a single-pass replay of the 91
+questions that reached both output limits.
+
 To test [two-pass LoopCD](native/windows/hvq-settings.md#experimental-two-pass-loopcd),
 add `-LoopPasses 2 -LoopCD 0.15` when starting the source-built server.
 The default remains one pass. The [trained 1214 LoopLoRA

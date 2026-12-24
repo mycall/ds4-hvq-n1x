@@ -6,6 +6,11 @@ paging and loop settings. It never opens a second copy of the weights.
 The original prompt sweep still runs in process. Its `--quality` flag selects
 kernel precision.
 
+See the [1214 hVQ intelligence results](ds41-hvq-n1x-quality.md) for
+the 854-case LoopLoRA evaluation, higher-budget retries and single-pass
+analysis of the remaining capped cases. The [two-pass screen](#n1x-1214-hvq-two-pass-comparison)
+below uses a different, adapter-free experiment.
+
 ## Quick start on Windows ARM64
 
 Use a source build that lists `--suite` in `ds4-bench.exe --help`. The
@@ -150,6 +155,45 @@ The runner checks the original plan and selects every response with
 each prompt from the beginning. The new summary scores only this subset.
 Its `retry` section counts gains and losses of full credit relative to
 the same cases in the original run. Keep the full-suite score separate.
+
+## Investigate capped replies at the same budget
+
+Use `--replay-capped` on a completed run, including a previous retry.
+Supply the same suite, seed, lengths, sample limit, effort and token cap.
+For example, to compare the remaining 8,192-token failures on a freshly
+started single-pass server, run
+
+```powershell
+& $bench --suite all --max-tokens 8192 --replay-capped target/retry-8192 --repetition --label stock --out target/replay-stock
+```
+
+Repeat with the same source and a new label and output directory after
+switching the server configuration. Match both plan hashes. Cases were
+selected by the source configuration's failures, so use this comparison
+to diagnose those failures. Compare full runs on unfiltered prompts
+before drawing conclusions about overall accuracy.
+
+`--repetition` works on any quality suite. It measures the server's
+`reasoning_content` and the visible answer separately. Only the visible
+answer goes to the grader. The runner stores counts for the reasoning
+channel and discards its text. A zero unit count means there was no text
+to inspect. Grading ignores elapsed time and repetition statistics.
+
+- Units are case-folded words, numbers and individual punctuation marks.
+  They differ from model tokens. The longest exact cycle requires at
+  least three adjacent copies of a pattern of 1–64 units.
+- `duplicate_pct` counts duplicate overlapping windows of 4, 16 and 64
+  units. `tail16_pct` uses 16-unit windows within the last 512 units.
+  Missing values indicate too little text to form a window.
+- Sentences need eight words or numbers. An exact repeat matches an
+  earlier word sequence. A similar sentence shares at least 80% of its
+  combined unique vocabulary with one of the previous 32 eligible
+  sentences. This measures word overlap. Equations or lists can trigger
+  it, and paraphrases can escape it.
+- The summary counts replies with a cycle spanning 64 or more units,
+  a full tail with at least 50% duplicate windows, or three or more
+  exact or similar sentence repetitions. Categories overlap. These
+  signals alone cannot establish why a response reached its limit.
 
 ## Results and recovery
 

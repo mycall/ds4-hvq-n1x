@@ -99,6 +99,44 @@ class Quality(unittest.TestCase):
             self.assertEqual((retry["original_full_credit"], retry["gained"], retry["lost"]), (1, 1, 1))
             self.assertFalse((source / "row-000001.json").samefile(args.out / "row-000001.json"))
 
+            # Re-select from the retry itself. Only Q2 is still capped.
+            args.replay_capped, args.retry_capped = args.out, None
+            args.repetition = True
+            args.out = Path(d) / "replay"
+            args.max_tokens = 64
+            with self.assertRaisesRegex(ValueError, "same --max-tokens"):
+                q.run(args, cases, {}, {})
+            args.max_tokens = 32
+            capped = reply("length", None)
+            capped["choices"][0]["message"]["reasoning_content"] = "private repeated phrase " * 32
+            with patch.object(q, "request", side_effect=[models, capped]) as req:
+                q.run(args, cases, {}, {})
+                self.assertEqual(req.call_count, 2)
+                self.assertEqual(req.call_args.args[1]["messages"][0]["content"], "Q2")
+            row = json.loads((args.out / "row-000001.json").read_bytes())
+            self.assertEqual(row["score"], 0)
+            self.assertEqual(row["repetition"]["reasoning"]["period_units"], 3)
+            self.assertEqual(row["repetition"]["answer"]["units"], 0)
+            self.assertNotIn("private", json.dumps(row))
+            report = json.loads((args.out / "summary.json").read_bytes())
+            self.assertEqual(report["repetition"]["reasoning"]["cycles_64plus"], 1)
+            self.assertEqual(report["replay"]["source_plan"],
+                             json.loads((args.replay_capped / "summary.json").read_bytes())["plan_sha256"])
+
+    def test_repetition(self):
+        self.assertEqual(q.repetition("")["cycle_units"], 0)
+        self.assertIsNone(q.repetition("short")["tail16_pct"])
+        self.assertEqual(q.repetition("yes " * 70)["period_units"], 1)
+        self.assertEqual(q.repetition("a b c a b c")["cycle_units"], 0)
+        repeated = q.repetition("a b c d " * 128)
+        self.assertEqual(repeated["cycle_units"], 512)
+        self.assertGreater(repeated["tail16_pct"], 95)
+        self.assertEqual(repeated["period_units"], 4)
+        sentence = "We need eight or more words for this sentence. "
+        counts = q.repetition(sentence * 2 + sentence.replace("sentence", "example"))
+        self.assertEqual((counts["exact_sentences"], counts["similar_sentences"]), (1, 1))
+        self.assertEqual(q.repetition(" ".join(map(str, range(1024))))["tail16_pct"], 0)
+
     def test_bad_server_responses(self):
         args = argparse.Namespace(seed=0, model_id="m", max_tokens=None, effort="medium")
         item = ("ruler/vt/4096", "id", "Q", ["A"])

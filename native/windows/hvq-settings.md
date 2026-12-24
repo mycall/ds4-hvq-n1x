@@ -50,7 +50,8 @@ The N1X three-pass smoke test checked generation, a structured tool call
 and chat switching. Returning to the first chat reused all 2,178 prompt
 tokens. All 27 DSpark rollback checks passed. The [eight-case quality
 comparison](../../docs/benchmarks/quality.md#n1x-1214-hvq-two-pass-comparison)
-covers only the adapter-free modes.
+covers only the adapter-free modes. See the [1214 intelligence benchmarks](../../docs/benchmarks/ds41-hvq-n1x-quality.md)
+for the step-60 evaluation and the single-pass replay of capped questions.
 
 ## Experimental two-pass LoopCD
 
